@@ -13,13 +13,38 @@ const fresh = () => ({ v: 1, units: 'lb', bw: null, name: '', restSec: 120, week
 let S = fresh();
 let storageOk = true;
 try { const raw = localStorage.getItem(KEY); if (raw) S = Object.assign(fresh(), JSON.parse(raw)); } catch (e) { storageOk = false; }
+// Height (3.2) is kept in inches like Android. Before 3.2 it was kept as typed (labH), in whichever unit was on.
+// Heights in inches and centimeters don't overlap, so 100 or more is centimeters and anything lower is inches.
+function migrateHeight(st) { if (st.heightIn == null && st.labH != null && st.labH !== '') { const v = parseFloat(String(st.labH).replace(',', '.')); if (v > 0) st.heightIn = v >= 100 ? v / 2.54 : v; } delete st.labH; return st; }
+const hadOldHeight = 'labH' in S; migrateHeight(S);
 let saveT = 0;
 function save(now) {
-  clearTimeout(saveT);
-  const w = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); storageOk = true; } catch (e) { storageOk = false; } };
+  clearTimeout(saveT); saveT = 0;
+  const w = () => { saveT = 0; try { localStorage.setItem(KEY, JSON.stringify(S)); storageOk = true; } catch (e) { storageOk = false; } saveWarn(); };
   now ? w() : (saveT = setTimeout(w, 250));
 }
+// Asks Safari not to clear Lift's storage when space runs low (ignored where unsupported).
 try { navigator.storage?.persist?.(); } catch (e) {}
+// A save still waiting on its 250 ms delay is written right away when the app is hidden or closed (3.2).
+const flush = () => { if (saveT) save(true); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+addEventListener('pagehide', flush);
+// When saving fails, a banner stays on every screen (Today and the workout sheet included) until a save works (3.2).
+function saveWarn() {
+  let el = document.getElementById('saveWarn');
+  if (storageOk) { el?.remove(); document.getElementById('saveWarnCss')?.remove(); return; }
+  if (el) return;
+  el = document.createElement('div'); el.id = 'saveWarn'; el.setAttribute('role', 'alert');
+  el.style.cssText = 'position:fixed;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 8px);z-index:50;background:#ff453a;color:#fff;border-radius:16px;padding:12px 14px;font-size:15px;line-height:1.35;box-shadow:0 8px 30px rgba(0,0,0,.3)';
+  el.innerHTML = '<b>Lift couldn\'t save on this phone.</b> Recent changes could be lost when the app closes. Copy a backup now, then open Lift from its Home Screen icon (not a private tab). <button data-act="copyBackup" style="display:block;margin-top:8px;background:#fff;color:#ff453a;border-radius:12px;padding:8px 12px;font-weight:700">Copy Backup Text</button>';
+  document.body.append(el);
+  // Moves the page and the workout sheet down so the banner never covers their buttons.
+  const h = el.offsetHeight + 8, css = document.createElement('style'); css.id = 'saveWarnCss';
+  css.textContent = `#app{padding-top:calc(var(--sat) + 8px + ${h}px) !important}#sheet{padding-top:calc(var(--sat) + 8px + ${h}px) !important}`;
+  document.head.append(css);
+}
+// Checks once at startup that this browser lets Lift save at all, so the warning shows before anything is lost.
+try { localStorage.setItem(KEY + '.probe', '1'); localStorage.removeItem(KEY + '.probe'); } catch (e) { storageOk = false; }
 
 // ─── Units & math ───
 const kg = () => S.units === 'kg';
@@ -45,6 +70,8 @@ let CAT = new Map(), CAT_LIST = [], STUDY = null;
 const exName = id => (CAT.get(id)?.n ?? S.custom.find(c => c.id === id)?.n ?? 'Exercise');
 const ex = id => CAT.get(id) ?? S.custom.find(c => c.id === id) ?? { id, n: 'Exercise', q: '', p: [] };
 const isBarbell = id => ex(id).q === 'barbell';
+const imgUrl = e => e?.img ? 'https://raw.githubusercontent.com/yuhonas/free-exercise-db/main/exercises/' + e.img : e?.g ? 'https://static.exercisedb.dev/media/' + e.g : null;
+const thumb = (id, sz = 44) => { const u = imgUrl(ex(id)); return u ? `<img src="${esc(u)}" alt="" loading="lazy" width="${sz}" height="${sz}" style="width:${sz}px;height:${sz}px;border-radius:12px;object-fit:cover;background:#fff;flex:none" onerror="this.style.visibility='hidden'">` : `<span style="width:${sz}px;height:${sz}px;flex:none"></span>`; };
 const isBW = id => ex(id).q === 'body only';
 async function loadData() {
   const [c, s] = await Promise.all([fetch('exercises.json').then(r => r.json()), fetch('study.json').then(r => r.json())]);
@@ -54,7 +81,8 @@ const POPULAR = ['Barbell_Squat', 'Barbell_Bench_Press_-_Medium_Grip', 'Barbell_
 
 // ─── History queries ───
 const done = () => S.workouts.filter(w => w.end).sort((a, b) => b.start - a.start);
-function workingSets(w, eid) { return (w.ex.find(e => e.eid === eid)?.sets ?? []).filter(s => s.done && s.t !== 'W' && s.r > 0); }
+const WORK = s => s.t !== 'W' && s.t !== 'X';
+function workingSets(w, eid) { return (w.ex.find(e => e.eid === eid)?.sets ?? []).filter(s => s.done && WORK(s) && s.r > 0); }
 function lastTime(eid, beforeId) { for (const w of done()) if (w.id !== beforeId) { const s = workingSets(w, eid); if (s.length) return { w, s }; } return null; }
 function bestE1(eid, exceptId) {
   let b = 0;
@@ -67,8 +95,8 @@ function sessionsFor(eid) {
     return { w, sets: s, e1: Math.max(...s.map(x => e1rm(x.w, x.r, x.rpe) ?? 0)), top: Math.max(...s.map(x => x.w ?? 0)) };
   });
 }
-function volume(w) { let v = 0; for (const e of w.ex) for (const s of e.sets) if (s.done && s.t !== 'W' && s.w > 0 && s.r > 0) v += s.w * s.r; return v; }
-function setsDone(w) { return w.ex.reduce((n, e) => n + e.sets.filter(s => s.done && s.t !== 'W').length, 0); }
+function volume(w) { let v = 0; for (const e of w.ex) for (const s of e.sets) if (s.done && WORK(s) && s.w > 0 && s.r > 0) v += s.w * s.r; return v; }
+function setsDone(w) { return w.ex.reduce((n, e) => n + e.sets.filter(s => s.done && WORK(s)).length, 0); }
 function prsIn(w) {
   const out = [];
   for (const e of w.ex) {
@@ -83,6 +111,7 @@ function prsIn(w) {
 // Next target: every working set last time hit its reps → add a small jump; otherwise repeat the weight.
 function suggest(eid, beforeId) {
   const lt = lastTime(eid, beforeId); if (!lt) return null;
+  if (Date.now() - lt.w.start > 183 * DAY) { const t = Math.max(...lt.s.map(x => x.w ?? 0)); if (t > 0) { const step = kg() ? 2.5 * LB_PER_KG : 5; return { w: Math.round(t * 0.7 / step) * step, r: lt.s[0].r, why: `Back after a break: about 70% of ${new Date(lt.w.start).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}` }; } }
   const top = lt.s.reduce((a, s) => (s.w ?? 0) > (a.w ?? 0) ? s : a, lt.s[0]);
   if (!top.w || top.w <= 0) return null;
   const allHit = lt.s.filter(s => s.w === top.w).every(s => s.r >= top.r);
@@ -182,7 +211,8 @@ VIEWS.today = () => {
   // Weeks in a row that hit the weekly goal (this week counts once it's hit).
   let streak = 0;
   if (S.weekGoal) for (let k = 0; k < 520; k++) { const a = wk - k * 7 * DAY, n = ws.filter(w => w.start >= a && w.start < a + 7 * DAY).length; if (n >= S.weekGoal) streak++; else if (k > 0) break; }
-  return head(greet, new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })) + install + `
+  const nb = sinceBackup(), backupCard = nb >= 10 ? `<div class="pad" style="margin-bottom:12px"><div class="card"><div class="row" style="align-items:flex-start"><div class="grow"><h3>Back up your log</h3><p class="sub" style="margin:2px 0 0">${S.backupAt ? nb + ' workouts since your last backup on ' + dateStr(S.backupAt) : nb + ' workouts and no backup yet'}. Your log lives only on this phone, and Safari can clear it.</p></div><button aria-label="Remind me later" style="width:36px;height:36px;color:var(--ink3)" data-act="snoozeBackup">${ico('x', 18)}</button></div><button class="btn" style="margin-top:10px" data-act="export">Save Backup File</button></div></div>` : '';
+  return head(greet, new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })) + install + backupCard + `
   <div class="hero">
     <h2>${S.active ? 'Workout in progress' : ws.length ? 'Ready when you are' : 'Your first workout'}</h2>
     <p class="sub" style="margin:4px 0 14px">${S.active ? esc(S.active.name) + ' · ' + dur(Date.now() - S.active.start) : last ? 'Last: ' + esc(last.name) + ', ' + dateStr(last.start) : 'Start empty and add exercises as you go.'}</p>
@@ -195,9 +225,16 @@ VIEWS.today = () => {
   ${S.weekGoal ? `<div class="dots">${Array.from({ length: S.weekGoal }, (_, i) => `<i class="${i < thisWeek ? 'on' : ''}"></i>`).join('')}</div>` : ''}
   ${streak >= 2 ? `<p class="cap" style="margin:10px 0 0;color:var(--gold);font-weight:600">🔥 ${streak} weeks in a row at your goal</p>` : ''}
   ${(() => { const q = quietMuscles(); return q.length ? `<p class="cap" style="margin:8px 0 0">No direct work lately: ${q.map(([m, d]) => esc(m) + ' ' + d + ' days').join(', ')}.</p>` : ''; })()}</div></div>
+  ${(() => { const l = lbRankLine(); return l ? `<div class="pad" style="margin-top:12px"><button class="card row" style="width:100%;text-align:left" data-act="lb"><span style="font-size:20px">🏆</span><div class="grow"><h3>Leaderboard · ${esc(S.lb.group)}</h3><div class="cap">${esc(l[0].toUpperCase() + l.slice(1))}</div></div><span style="color:var(--ink3)">${ico('chev', 16)}</span></button></div>` : ''; })()}
   ${prs.length ? `<p class="sec-t">Recent PRs</p><div class="pad"><div class="card list" style="padding:2px 16px">${prs.map(p => `<button class="li" data-act="exercise" data-id="${esc(p.eid)}"><span style="color:var(--gold)">★</span><div class="grow"><h3>${esc(exName(p.eid))}</h3><div class="cap">${dateStr(p.at)}</div></div><b>${whole(p.e1)} ${unit()}</b></button>`).join('')}</div></div>` : ''}
   ${(() => { const ms = muscleSets(); if (!ms.length) return ''; const max = Math.max(...ms.map(x => x[1]), 10);
     return `<p class="sec-t">Sets this week</p><div class="pad"><div class="card">${ms.slice(0, 8).map(([m, n]) => `<div class="row" style="margin:5px 0"><span style="width:96px;font-size:15px;text-transform:capitalize">${esc(m)}</span><div class="grow" style="height:8px;border-radius:4px;background:var(--card2);overflow:hidden"><i style="display:block;height:100%;width:${n / max * 100}%;background:${n >= 10 ? 'var(--ok)' : 'var(--acc)'}"></i></div><b style="width:28px;text-align:right;font-size:15px">${n}</b></div>`).join('')}<p class="cap" style="margin:8px 0 0">Working sets per muscle since Monday. Green is 10+, a common weekly target (see Study › How many sets a week?).</p></div></div>`; })()}
+  ${(() => { const now = new Date(), past = ws.filter(w => { const d = new Date(w.start); return d.getFullYear() < now.getFullYear() && Math.abs((new Date(now.getFullYear(), d.getMonth(), d.getDate()) - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / DAY) <= 3; });
+    if (!past.length) return ''; const w = past[0], yrs = now.getFullYear() - new Date(w.start).getFullYear();
+    const lead = w.ex.map(e => ({ e, s: workingSets(w, e.eid) })).filter(x => x.s.length).sort((a, b) => Math.max(...b.s.map(z => z.w ?? 0)) - Math.max(...a.s.map(z => z.w ?? 0)))[0];
+    const nowBest = lead ? bestE1(lead.e.eid) : 0, then = lead ? Math.max(...lead.s.map(z => e1rm(z.w, z.r, z.rpe) ?? 0)) : 0;
+    return `<p class="sec-t">On this day</p><div class="pad"><button class="card" style="width:100%;text-align:left;display:block" data-act="workout" data-id="${w.id}"><div class="cap">${yrs} year${yrs > 1 ? 's' : ''} ago · ${dateStr(w.start)}</div><h3 style="margin:4px 0">${esc(w.name)}</h3>${lead ? `<div class="sub">${esc(exName(lead.e.eid))}: est. max ${whole(then)} then, ${whole(nowBest)} ${unit()} now${nowBest > then ? ` <b style="color:var(--ok)">(+${whole(nowBest - then)})</b>` : ''}</div>` : ''}</button></div>`; })()}
+  ${(S.qod || {}).day !== today0() ? `<p class="sec-t">Question of the day</p><div class="pad"><button class="card" style="width:100%;text-align:left;display:block" data-act="tab" data-t="study"><h3>${esc(qodOf(today0()).t)}</h3><div class="cap" style="margin-top:4px;color:var(--acc)">Answer in Study${(S.qod || {}).day === today0() - 1 && S.qod.streak > 1 ? ' · keep your ' + S.qod.streak + '-day streak' : ''}</div></button></div>` : ''}
   <p class="sec-t">Today's read</p><div class="pad">${featCard(art)}</div>`;
 };
 
@@ -218,12 +255,12 @@ function tickSet(ei, si) {
   s.done = !s.done;
   if (s.done) {
     s.at = Date.now();
-    if (s.t !== 'W' && s.w > 0 && s.r > 0) {
+    if (WORK(s) && s.w > 0 && s.r > 0) {
       const mine = e1rm(s.w, s.r, s.rpe), prior = bestE1(e.eid, S.active.id);
       const earlier = Math.max(0, ...e.sets.filter((x, i) => i !== si && x.done && x.t !== 'W').map(x => e1rm(x.w, x.r, x.rpe) ?? 0));
       if (prior > 0 && mine > prior + 0.01 && mine > earlier + 0.01) prBanner(exName(e.eid), mine);
     }
-    startRest(S.restSec);
+    startRest(S.restFor?.[e.eid] ?? S.restSec);
   }
   save(); renderSheet();
 }
@@ -240,6 +277,7 @@ function finishWorkout() {
     ${prs.map(p => `<p style="margin:4px 0">★ <b>${esc(exName(p.eid))}</b>: est. max ${whole(p.e1)} ${unit()}</p>`).join('')}
     <div style="display:grid;gap:8px;margin-top:14px"><button class="btn" data-act="closeModal">Done</button><button class="btn sec" data-act="saveTpl" data-id="${w.id}">Save as Template</button></div>`);
   render();
+  if (S.lb?.id) lbSync(true);
 }
 
 // ─── Workout sheet ───
@@ -256,14 +294,14 @@ function renderSheet() {
       <button class="btn sm" style="margin-top:44px" data-act="finish">Finish</button></div>
     ${w.ex.map((e, ei) => {
       const lt = lastTime(e.eid, w.id), sg = suggest(e.eid, w.id);
-      return `<div class="card exc"><div class="row" style="margin-bottom:6px"><button class="grow" style="text-align:left" data-act="exercise" data-id="${esc(e.eid)}"><h3 style="color:var(--acc)">${esc(exName(e.eid))}</h3></button>
+      return `<div class="card exc"><div class="row" style="margin-bottom:6px">${thumb(e.eid, 40)}<button class="grow" style="text-align:left" data-act="exercise" data-id="${esc(e.eid)}"><h3 style="color:var(--acc)">${esc(exName(e.eid))}</h3></button>
         ${isBarbell(e.eid) ? `<button class="link" data-act="plates" data-ei="${ei}">Plates</button>` : ''}
         <button aria-label="Exercise options" style="width:40px;height:36px" data-act="exMenu" data-ei="${ei}">${ico('more', 24, 3)}</button></div>
         <div class="set hd"><span style="text-align:center">Set</span><span style="text-align:center">Last</span><span style="text-align:center">${isBW(e.eid) ? '+' + kgU : kgU}</span><span style="text-align:center">Reps</span><span></span></div>
         ${e.sets.map((s, si) => {
           const prev = lt?.s[si];
-          const n = s.t === 'W' ? 'W' : e.sets.slice(0, si + 1).filter(x => x.t !== 'W').length;
-          return `<div class="set ${s.done ? 'done' : ''}"><button class="n ${s.t === 'W' ? 'w' : ''}" data-act="setType" data-ei="${ei}" data-si="${si}" aria-label="Set type">${n}</button>
+          const n = { W: 'W', D: 'D', X: '✕' }[s.t] ?? e.sets.slice(0, si + 1).filter(x => x.t === 'N').length;
+          return `<div class="set ${s.done ? 'done' : ''}"><button class="n ${s.t === 'W' ? 'w' : ''}" style="${s.t === 'D' ? 'color:#5e8bff' : s.t === 'X' ? 'color:var(--acc)' : ''}" data-act="setType" data-ei="${ei}" data-si="${si}" aria-label="Set type">${n}</button>
             <span class="prev">${prev ? wt(prev.w) + '×' + prev.r : '—'}</span>
             <input inputmode="decimal" data-f="w" data-ei="${ei}" data-si="${si}" value="${s.w == null ? '' : wt(s.w)}" placeholder="${prev ? wt(prev.w) : ''}" aria-label="Weight">
             <input inputmode="numeric" data-f="r" data-ei="${ei}" data-si="${si}" value="${s.r ?? ''}" placeholder="${prev?.r ?? ''}" aria-label="Reps">
@@ -277,7 +315,7 @@ function renderSheet() {
     <div class="pad" style="display:grid;gap:10px"><button class="btn" data-act="pickExercise">${ico('plus', 20)}Add Exercise</button>
     <textarea class="field" id="wnotes" rows="2" placeholder="Notes: how it felt, sleep, anything worth remembering">${esc(w.notes)}</textarea>
     <button class="btn sec" data-act="askDiscard">Discard Workout</button>
-    <p class="cap" style="text-align:center">Tap a set number to switch it between warm-up (W) and working. Weights are in ${kgU}.</p></div>`;
+    <p class="cap" style="text-align:center">Tap a set number to cycle: working → warm-up (W) → drop set (D) → missed attempt (✕, never counts). Weights are in ${kgU}.</p></div>`;
 }
 sheet().addEventListener('input', e => {
   const t = e.target, w = S.active; if (!w) return;
@@ -342,7 +380,15 @@ setInterval(() => { if (!S.active) return; const el = $('#elapsed'); if (el) el.
 
 // ─── Feedback ───
 function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.append(t); setTimeout(() => t.remove(), 2400); }
-function prBanner(name, e1) { const t = document.createElement('div'); t.className = 'pr'; t.innerHTML = `★ New PR · ${esc(name)}<div style="font-weight:500;font-size:15px">Estimated max ${whole(e1)} ${unit()}</div>`; document.body.append(t); setTimeout(() => t.remove(), 3600); }
+function confetti() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const c = document.createElement('canvas'); c.style.cssText = 'position:fixed;inset:0;z-index:54;pointer-events:none'; c.width = innerWidth * 2; c.height = innerHeight * 2; c.style.width = innerWidth + 'px'; c.style.height = innerHeight + 'px'; document.body.append(c);
+  const g = c.getContext('2d'), cols = ['#e3303f', '#f2b51d', '#34c759', '#5e8bff', '#ffffff'];
+  const ps = Array.from({ length: 140 }, () => ({ x: c.width / 2, y: c.height * .35, vx: (Math.random() - .5) * 34, vy: -Math.random() * 30 - 8, r: Math.random() * 6.28, s: 8 + Math.random() * 10, c: cols[Math.random() * 5 | 0] }));
+  let f = 0; (function step() { g.clearRect(0, 0, c.width, c.height); for (const p of ps) { p.x += p.vx; p.y += p.vy; p.vy += 1.1; p.vx *= .99; p.r += .2; g.save(); g.translate(p.x, p.y); g.rotate(p.r); g.fillStyle = p.c; g.fillRect(-p.s / 2, -p.s / 4, p.s, p.s / 2); g.restore(); } if (++f < 110) requestAnimationFrame(step); else c.remove(); })();
+}
+function chime() { try { if (!actx) return; [523, 659, 784, 1047].forEach((fq, i) => { const o = actx.createOscillator(), gn = actx.createGain(), t = actx.currentTime + i * .09; o.type = 'triangle'; o.frequency.value = fq; gn.gain.setValueAtTime(.0001, t); gn.gain.exponentialRampToValueAtTime(.2, t + .02); gn.gain.exponentialRampToValueAtTime(.0001, t + .35); o.connect(gn).connect(actx.destination); o.start(t); o.stop(t + .4); }); } catch (e) {} }
+function prBanner(name, e1) { confetti(); chime(); const t = document.createElement('div'); t.className = 'pr'; t.innerHTML = `★ New PR · ${esc(name)}<div style="font-weight:500;font-size:15px">Estimated max ${whole(e1)} ${unit()}</div>`; document.body.append(t); setTimeout(() => t.remove(), 3600); }
 function modal(html) { $('#modalBox').innerHTML = html; $('#modal').style.display = 'flex'; }
 function closeModal() { $('#modal').style.display = 'none'; }
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
@@ -376,7 +422,7 @@ function fillPicker() {
   const q = pickQ.trim();
   $('#pickL').innerHTML = (q && !list.some(e => e.n.toLowerCase() === q.toLowerCase()) ? `<button class="li" data-act="customEx"><span style="color:var(--acc)">${ico('plus')}</span><div class="grow"><h3>Create "${esc(q)}"</h3><div class="cap">Your own exercise</div></div></button>` : '') +
     (!q && !pickM ? '<p class="cap" style="margin:4px 0">Your lifts and common ones. Search for the rest.</p>' : '') +
-    list.map(e => `<button class="li" data-act="pick" data-id="${esc(e.id)}"><div class="grow"><h3 style="font-weight:500">${esc(e.n)}</h3><div class="cap">${esc((e.p || []).join(', '))}${e.q ? ' · ' + esc(e.q) : ''}</div></div></button>`).join('');
+    list.map(e => `<button class="li" data-act="pick" data-id="${esc(e.id)}">${thumb(e.id)}<div class="grow"><h3 style="font-weight:500">${esc(e.n)}</h3><div class="cap">${esc((e.p || []).join(', '))}${e.q ? ' · ' + esc(e.q) : ''}</div></div></button>`).join('');
 }
 
 // ─── Plates ───
@@ -472,7 +518,7 @@ function fillExList() {
   if (!q && !list.length) list = POPULAR.map(id => CAT.get(id)).filter(Boolean);
   el.innerHTML = list.map(e => {
     const b = bestE1(e.id);
-    return `<button class="li" data-act="exercise" data-id="${esc(e.id)}"><div class="grow"><h3 style="font-weight:500">${esc(e.n)}</h3><div class="cap">${esc((e.p || []).join(', '))}</div></div>${b ? `<span class="cap">${whole(b)} ${unit()}</span>` : ''}<span style="color:var(--ink3)">${ico('chev', 16)}</span></button>`;
+    return `<button class="li" data-act="exercise" data-id="${esc(e.id)}">${thumb(e.id)}<div class="grow"><h3 style="font-weight:500">${esc(e.n)}</h3><div class="cap">${esc((e.p || []).join(', '))}</div></div>${b ? `<span class="cap">${whole(b)} ${unit()}</span>` : ''}<span style="color:var(--ink3)">${ico('chev', 16)}</span></button>`;
   }).join('') || '<p class="sub" style="padding:12px 0">No matches.</p>';
 }
 PAGES.exercise = ({ id }) => {
@@ -480,6 +526,7 @@ PAGES.exercise = ({ id }) => {
   const best = ss.reduce((a, s) => Math.max(a, s.e1), 0), heavy = ss.reduce((a, s) => Math.max(a, s.top), 0);
   const reads = forExercise(e);
   return head(e.n, esc((e.p || []).join(', ')) + (e.q ? ' · ' + esc(e.q) : ''), stack.length > 1 ? 'Back' : tab === 'exercises' ? 'Exercises' : 'Back') +
+    (imgUrl(e) ? `<div class="pad" style="margin-bottom:12px"><img src="${esc(imgUrl(e))}" alt="${esc(e.n)}" loading="lazy" style="width:100%;max-height:280px;object-fit:contain;border-radius:20px;background:#fff" onerror="this.remove()"></div>` : '') +
     `<div class="pad">${ss.length ? `<div class="card"><div class="row"><div class="grow"><div class="stat">${whole(best)}</div><div class="cap">est. 1RM (${unit()})</div></div><div class="grow"><div class="stat">${wt(heavy)}</div><div class="cap">heaviest</div></div><div class="grow"><div class="stat">${ss.length}</div><div class="cap">sessions</div></div></div>
       ${ss.length >= 2 ? chart(ss.slice().reverse().map(s => [s.w.start, toShow(s.e1)])) + '<p class="cap" style="margin:4px 0 0">Best estimated 1RM per session</p>' : ''}
       ${levelHtml(id, best)}</div>` :
@@ -530,6 +577,9 @@ function fillStudy() {
   if (!searching) {
     html += `<div class="pad"><button class="card row" style="width:100%;text-align:left;margin-top:8px" data-act="quiz"><span style="color:var(--acc);font-size:22px">✦</span><div class="grow"><h3>Quiz me</h3><div class="cap">5 questions with reasons${S.quizBest ? ` · best ${S.quizBest}/5` : ''}${S.missed.length ? ` · ${S.missed.length} to review` : ''}</div></div><span style="color:var(--ink3)">${ico('chev', 16)}</span></button></div>`;
     html += `<div class="pad"><button class="card row" style="width:100%;text-align:left;margin-top:8px" data-act="glossary"><span style="color:var(--acc)">${ico('book', 22)}</span><div class="grow"><h3>Glossary</h3><div class="cap">${STUDY.glossary.length} terms, from 1RM to Valsalva</div></div><span style="color:var(--ink3)">${ico('chev', 16)}</span></button></div>`;
+    html += `<div class="pad"><button class="card row" style="width:100%;text-align:left;margin-top:8px" data-act="lab"><span style="color:var(--acc);font-size:20px">⚗︎</span><div class="grow"><h3>Lab</h3><div class="cap">1RM formulas, RPE chart, DOTS</div></div><span style="color:var(--ink3)">${ico('chev', 16)}</span></button></div>`;
+    html += qodCard();
+    { const n = Object.keys(S.notes || {}).length; if (n) html += `<div class="pad" style="margin-top:12px"><button class="card row" style="width:100%;text-align:left" data-act="shareNotes"><span style="color:var(--acc)">${ico('book', 22)}</span><div class="grow"><h3>My notes</h3><div class="cap">${n} article${n === 1 ? '' : 's'} · tap to share or copy them</div></div><span style="color:var(--ink3)">${ico('chev', 16)}</span></button></div>`; }
     html += `<p class="sec-t">Today's read</p><div class="pad">${featCard(todaysRead())}</div>`;
     const saved = STUDY.articles.filter(a => S.saved.includes(a.id));
     if (saved.length) html += `<p class="sec-t">Saved</p><div class="pad"><div class="card list" style="padding:2px 16px">${saved.map(row).join('')}</div></div>`;
@@ -560,6 +610,7 @@ PAGES.article = ({ id }) => {
     ${p ? `<div class="foryou"><b style="color:var(--gold);flex:none">For you</b><span>${esc(p)}</span></div>` : !S.bw && ['protein', 'caffeine', 'bulking'].includes(a.id) ? `<p class="cap pad">Add your bodyweight in Profile to see your own numbers here.</p>` : ''}
     <div class="art" style="padding:0 20px">${a.sections.map(s => (s.h ? `<h3 style="font-size:19px;margin:6px 0 8px">${esc(s.h)}</h3>` : '') + s.p.map(x => `<p>${esc(x)}</p>`).join('')).join('')}</div>
     <div class="pad"><div class="card"><h3>In the gym</h3>${a.gym.map(g => `<div class="row" style="align-items:flex-start;margin-top:8px"><i style="width:6px;height:6px;border-radius:3px;background:${c};margin-top:9px;flex:none"></i><span>${esc(g)}</span></div>`).join('')}</div></div>
+    <p class="sec-t">My notes</p><div class="pad"><textarea class="field" id="noteT" data-id="${esc(a.id)}" rows="4" style="width:100%;resize:vertical;font:inherit" placeholder="What stood out? How will you use it?">${esc((S.notes || {})[a.id] || '')}</textarea><p class="cap" style="margin:6px 0 0">Saved as you type. Study › My notes shares them all.</p></div>
     <p class="sec-t" id="refs">References</p><div style="padding:0 20px">${a.refs.map(r => `<p class="cap" style="margin:0 0 6px">${esc(r)}</p>`).join('')}</div>
     <p class="sec-t">Next</p><div class="pad">${featCard(next)}</div>`;
 };
@@ -622,11 +673,172 @@ PAGES.quiz = () => {
     ${Q.pick >= 0 ? `<p>${Q.pick === q.k ? 'Right. ' : 'Not quite. '}${esc(q.w)}</p>${a ? `<button class="link" data-act="article" data-id="${a.id}">Read: ${esc(a.title)}</button>` : ''}<button class="btn" style="margin-top:14px" data-act="quizNext">${Q.i === Q.qs.length - 1 ? 'See Score' : 'Next'}</button>` : ''}</div>`;
 };
 
+
+// ─── Leaderboard (2.1) — same scores and server as Android 0.70 ───
+function lbScores(now = Date.now()) {
+  const ws = done(), goal = S.weekGoal || 3, wk = weekStart(now);
+  const sessions30 = ws.filter(w => w.start >= now - 30 * DAY && w.start <= now).length;
+  const inWeek = a => ws.filter(w => w.start >= a && w.start < a + 7 * DAY).length;
+  let streak = 0, a = wk; if (inWeek(a) < goal) a -= 7 * DAY;
+  while (inWeek(a) >= goal && streak < 520) { streak++; a -= 7 * DAY; }
+  const best = (w, eid) => Math.max(0, ...workingSets(w, eid).filter(x => x.w > 0).map(x => e1rm(x.w, x.r, x.rpe) ?? 0));
+  const by = {}; for (const w of ws) if (w.start >= now - 90 * DAY) for (const e of w.ex) if (best(w, e.eid) > 0) (by[e.eid] ??= []).push(w);
+  const pcts = Object.entries(by).filter(([, l]) => l.length >= 2).sort((x, y) => y[1].length - x[1].length).slice(0, 5).map(([eid, l]) => {
+    const first = best(l.reduce((m, w) => w.start < m.start ? w : m), eid), rec = l.filter(w => w.start >= now - 30 * DAY);
+    if (!rec.length || first <= 0) return null; return (Math.max(...rec.map(w => best(w, eid))) - first) / first * 100; }).filter(x => x != null);
+  const gains = pcts.length ? pcts.reduce((x, y) => x + y, 0) / pcts.length : 0;
+  const prior = {}, q = [];
+  for (const w of [...ws].sort((x, y) => x.start - y.start)) {
+    let prs = 0; const sets = [];
+    for (const e of w.ex) { const ss = workingSets(w, e.eid).filter(x => x.w > 0); if (!ss.length) continue; sets.push(...ss);
+      const b = best(w, e.eid), p = prior[e.eid]; if (p != null && b > p + 0.01) prs++; if (p == null || b > p) prior[e.eid] = b; }
+    if (sets.length && w.start >= now - 30 * DAY) { const rated = sets.filter(x => x.rpe != null), hard = rated.length ? rated.filter(x => x.rpe >= 8).length / rated.length : 0.5;
+      q.push(40 * Math.min(1, sets.length / 15) + 30 * hard + 30 * Math.min(1, prs / 2)); }
+  }
+  const quality = q.length ? q.reduce((x, y) => x + y, 0) / q.length : 0;
+  return { streak, sessions30, gains: Math.round(gains * 10) / 10, quality: Math.round(quality * 10) / 10 };
+}
+const LB_BOARDS = [['Consistency', 'Workouts in the last 30 days, then weeks in a row at your weekly goal.'], ['Gains', 'Average % change in estimated max on your 5 most-trained lifts over the last 90 days.'], ['Quality', 'Average workout score (0-100) over 30 days: working sets, sets rated RPE 8+, and PRs.']];
+function lbRanked(list, b) { return [...list].sort(b === 0 ? (x, y) => y.sessions30 - x.sessions30 || y.streak - x.streak : b === 1 ? (x, y) => y.gains - x.gains : (x, y) => y.quality - x.quality); }
+function lbValue(e, b) { return b === 0 ? e.sessions30 + ' in 30 days' + (e.streak > 1 ? ' · ' + e.streak + ' wk streak' : '') : b === 1 ? (e.gains >= 0 ? '+' : '−') + num(Math.abs(e.gains)) + '%' : Math.round(e.quality) + ' / 100'; }
+async function lbRpc(fn, body) {
+  const L = S.lb, r = await fetch(L.url.replace(/\/+$/, '') + '/rest/v1/rpc/' + fn, { method: 'POST', headers: { apikey: L.key, Authorization: 'Bearer ' + L.key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const t = await r.text(); if (!r.ok) throw new Error('Server said ' + r.status + (t ? ': ' + t.slice(0, 120) : '')); return t ? JSON.parse(t) : null;
+}
+// Invites (2.2): base64url of "url\nkey\ngroup", the same code Android 0.71 makes.
+const b64u = t => btoa(unescape(encodeURIComponent(t))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function lbInviteLink() { const L = S.lb; return location.origin + location.pathname + '#join=' + b64u(L.url + '\n' + L.key + '\n' + L.group); }
+function lbParseInvite(text) {
+  const m = /join=([A-Za-z0-9_-]+)/.exec(text || '') || /^\s*([A-Za-z0-9_-]{30,})\s*$/.exec(text || ''); if (!m) return null;
+  try { const b = m[1].replace(/-/g, '+').replace(/_/g, '/'), raw = decodeURIComponent(escape(atob(b + '==='.slice((b.length + 3) % 4)))), p = raw.split('\n');
+    if (p.length !== 3 || !/^https:\/\//.test(p[0]) || p[1].length < 20 || !p[2].trim()) return null; return { url: p[0].trim(), key: p[1].trim(), group: p[2].trim().toLowerCase().slice(0, 30) }; } catch { return null; }
+}
+const ordinal = n => n + (n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th');
+function lbRankLine() { const L = S.lb, list = S.lbCache; if (!L?.id || !list?.length || !list.some(e => e.id === L.id)) return null;
+  return ['consistency', 'gains', 'quality'].map((n, b) => ordinal(lbRanked(list, b).findIndex(e => e.id === L.id) + 1) + ' in ' + n).join(', ') + ' of ' + list.length; }
+let lbState = { board: 0, list: null, busy: false, err: null };
+async function lbSync(quiet) {
+  const L = S.lb; if (!L?.id) return; lbState.busy = true; lbState.err = null; if (!quiet) render();
+  try { const m = lbScores();
+    await lbRpc('lift_submit', { p_id: L.id, p_secret: L.secret, p_group: L.group, p_name: L.name, p_platform: 'iPhone', p_streak: m.streak, p_sessions30: m.sessions30, p_gains: m.gains, p_quality: m.quality });
+    lbState.list = (await lbRpc('lift_board', { p_group: L.group }) || []).map(o => ({ id: o.id, name: o.name, platform: o.platform || '', streak: +o.streak || 0, sessions30: +o.sessions30 || 0, gains: +o.gains || 0, quality: +o.quality || 0 }));
+    S.lbCache = lbState.list; save();
+  } catch (e) { lbState.err = navigator.onLine === false ? 'You\'re offline. Connect and tap Refresh.' : (e.message || 'Couldn\'t reach the leaderboard'); }
+  lbState.busy = false; if (stack[stack.length - 1]?.p.k === 'lb') render();
+}
+PAGES.lb = () => {
+  const L = S.lb || {}, joined = !!L.id, m = lbScores(), b = lbState.board;
+  const mine = `<div class="pad" style="margin-bottom:12px"><div class="card"><h3>Your scores</h3><div class="row" style="margin-top:8px"><div class="grow"><div class="stat">${m.sessions30}</div><div class="cap">workouts, 30 days</div></div><div class="grow"><div class="stat">${(m.gains >= 0 ? '+' : '−') + num(Math.abs(m.gains))}%</div><div class="cap">gains, 90 days</div></div><div class="grow"><div class="stat">${Math.round(m.quality)}</div><div class="cap">workout quality</div></div></div>${m.streak > 1 ? `<p class="cap" style="margin:8px 0 0;color:var(--gold);font-weight:600">${m.streak} weeks in a row at your goal</p>` : ''}</div></div>`;
+  if (!joined) return head('Leaderboard', 'Compare with friends on Android or iPhone', 'Profile') + `<div class="pad" style="margin-bottom:12px"><div class="card" style="display:grid;gap:8px"><h3>Join a group</h3><p class="sub" style="margin:0">Everyone using the same server and group code shows up together, on Android or iPhone. Whoever runs the group shares these with you.</p>
+    ${L.invited ? `<p class="sub" style="margin:0;color:var(--ok)">Invite opened for group <b>${esc(L.group)}</b>. Pick the name others will see, then Join.</p>` : `<input class="field" id="lbInvite" placeholder="Paste an invite link" inputmode="url" autocapitalize="off" autocomplete="off"><p class="cap" style="margin:0">or fill in the server yourself:</p>`}
+    <input class="field" id="lbUrl" placeholder="Server URL (https://….supabase.co)" inputmode="url" autocapitalize="off" autocomplete="off" value="${esc(L.url || '')}">
+    <input class="field" id="lbKey" placeholder="Server key (anon / public)" autocapitalize="off" autocomplete="off" value="${esc(L.key || '')}">
+    <input class="field" id="lbGroup" placeholder="Group code" autocapitalize="off" autocomplete="off" maxlength="30" value="${esc(L.group || '')}">
+    <input class="field" id="lbName" placeholder="Display name others will see" maxlength="30" value="${esc(L.name || S.name || '')}">
+    <button class="btn" data-act="lbJoin">Join</button></div></div>` + mine;
+  const list = lbState.list;
+  const rows = lbState.err ? `<p class="sub" style="color:#ff453a;margin:8px 0">${esc(lbState.err)}</p>` : !list ? `<p class="sub" style="margin:8px 0">${lbState.busy ? 'Loading…' : 'Tap Refresh'}</p>` : list.length < 2 ? `<p class="sub" style="margin:8px 0">No one else yet. Share the group code <b>${esc(L.group)}</b> with friends.</p>` : '';
+  const ranked = list && !lbState.err ? lbRanked(list, b).map((e, i) => `<div class="row" style="padding:10px 8px;border-radius:12px;${e.id === L.id ? 'background:rgba(255,69,58,.14)' : ''}"><span style="width:28px;height:28px;border-radius:14px;display:grid;place-items:center;font-weight:700;font-size:13px;background:${['var(--gold)', '#B8BEC6', '#CD8B4E'][i] || 'var(--card2)'};color:${i < 3 ? '#000' : 'var(--ink)'}">${i + 1}</span><div class="grow" style="min-width:0"><h3 style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(e.name)}${e.id === L.id ? ' (you)' : ''}</h3><div class="cap">${esc(e.platform)}</div></div><b style="font-size:15px">${lbValue(e, b)}</b></div>`).join('') : '';
+  return head('Leaderboard', `Group "${esc(L.group)}" · Android and iPhone`, 'Profile') + mine + `<div class="pad"><div class="row" style="gap:8px;overflow-x:auto">${LB_BOARDS.map(([t], i) => `<button class="chip ${b === i ? 'on' : ''}" data-act="lbBoard" data-n="${i}">${t}</button>`).join('')}</div><p class="cap" style="margin:8px 4px 10px">${LB_BOARDS[b][1]}</p>
+  <div class="card" style="padding:6px 8px">${rows}${ranked}</div>
+  <div class="row" style="gap:8px;margin-top:12px"><button class="btn sec grow" data-act="lbSync">${lbState.busy ? 'Updating…' : 'Refresh'}</button><button class="btn sec grow" data-act="lbLeave">Leave Group</button></div>
+  <button class="btn sec" style="margin-top:8px" data-act="lbInvite">Invite Friends</button>
+  <p class="cap" style="margin:12px 4px 0">Only your display name and these three scores are shared, never your workouts. Scores update when you open this page and after each workout.</p></div>`;
+};
+
+
+// ─── Study › Lab (2.3) — same math as Android 0.72 (data/Lab.kt) ───
+const FORMULAS = [['Epley', 'Epley 1985. Lift uses this one, plus reps in reserve from RPE.', (w, r) => w * (1 + r / 30)], ['Brzycki', 'Brzycki 1993. Reads low at high reps; meant for 10 or fewer.', (w, r) => w * 36 / (37 - r)],
+  ['Lombardi', 'Lombardi 1989. A power curve; reads lower than Epley at moderate reps.', (w, r) => w * Math.pow(r, 0.1)], ['Lander', 'Lander 1985. Close to Brzycki below 10 reps.', (w, r) => 100 * w / (101.3 - 2.67123 * r)],
+  ['Mayhew', 'Mayhew et al. 1992. Fitted on bench press in college athletes.', (w, r) => 100 * w / (52.2 + 41.9 * Math.exp(-0.055 * r))], ['Wathan', 'Wathan 1994. Tends to read highest at moderate reps.', (w, r) => 100 * w / (48.8 + 53.8 * Math.exp(-0.075 * r))]];
+const RPE10 = [100, 95.5, 92.2, 89.2, 86.3, 83.7, 81.1, 78.6, 76.2, 73.9, 70.7, 68.0, 65.3, 62.6];
+function rpePct(reps, rpe) { if (reps < 1 || rpe < 6 || rpe > 10) return null; const e = reps + (10 - rpe) - 1, i = Math.floor(e); if (i >= RPE10.length - 1) return e <= RPE10.length - 1 ? RPE10[RPE10.length - 1] : null; return RPE10[i] + (RPE10[i + 1] - RPE10[i]) * (e - i); }
+function dotsKg(t, bw, women) { if (!(t > 0) || !(bw > 0)) return null; bw = Math.min(Math.max(bw, 40), women ? 150 : 210); const c = women ? [-0.0000010706, 0.0005158568, -0.1126655495, 13.6175032, -57.96288] : [-0.0000010930, 0.0007391293, -0.1918759221, 24.0900756, -307.75076]; return t * 500 / (c[0] * bw ** 4 + c[1] * bw ** 3 + c[2] * bw * bw + c[3] * bw + c[4]); }
+function navyBf(h, w, n, hip, women) { if (!(h > 0 && w > 0 && n > 0)) return null; let bf;
+  if (women) { if (!(hip > 0) || w + hip - n <= 0) return null; bf = 163.205 * Math.log10(w + hip - n) - 97.684 * Math.log10(h) - 78.387; }
+  else { if (w - n <= 0) return null; bf = 86.010 * Math.log10(w - n) - 70.041 * Math.log10(h) + 36.76; }
+  return bf >= 2 && bf <= 60 ? bf : null; }
+function ffmi(lb, bf, h) { if (!(lb > 0 && h > 0)) return null; const m = h * 0.0254, raw = lb * (1 - bf / 100) / LB_PER_KG / (m * m); return [raw, raw + 6.1 * (1.8 - m)]; }
+const ffmiBand = v => v < 18 ? 'Below average' : v < 20 ? 'Average' : v < 22 ? 'Above average' : v < 23 ? 'Excellent' : v < 25 ? 'Superior' : "Above what Kouri's drug-free lifters reached";
+const dotsBand = d => d < 200 ? 'Starting out' : d < 300 ? 'Trained' : d < 375 ? 'Strong, local-meet level' : d < 450 ? 'Competitive, state level' : d < 500 ? 'National level' : 'Elite';
+let lab = { w: '', r: '', orm: '', total: null, bw: null, h: '', wt: '', waist: '', neck: '', hips: '' };
+function labFill() {
+  const w = parseFloat(lab.w), r = parseInt(lab.r, 10), u = unit();
+  const est = w > 0 && r >= 1 && r <= 20 ? FORMULAS.map(([n, c, f]) => [n, c, r === 1 ? w : f(w, r)]) : [];
+  const e1 = $('#labEst'); if (e1) e1.innerHTML = est.length ? est.map(([n, c, v], i) => `<div class="row" style="padding:5px 0"><div class="grow"><div style="${i ? '' : 'font-weight:600'}">${n}${i ? '' : ' (Lift)'}</div><div class="cap">${c}</div></div><b>${Math.round(v)} ${u}</b></div>`).join('') + (() => { const lo = Math.min(...est.map(x => x[2])), hi = Math.max(...est.map(x => x[2])); return `<p class="cap" style="margin:4px 0 0">Spread: ${Math.round(hi - lo)} ${u} (${Math.round((hi - lo) / lo * 100)}%).</p><button class="link" data-act="labUse" data-v="${Math.round(est[0][2])}">Use as 1RM below</button>`; })() : '';
+  const one = parseFloat(lab.orm) > 0 ? parseFloat(lab.orm) : null, rp = [10, 9, 8, 7];
+  const t = $('#labRpe'); if (t) t.innerHTML = `<div class="row cap" style="font-weight:600"><span style="width:44px">Reps</span>${rp.map(x => `<span class="grow" style="text-align:right">@${x}</span>`).join('')}</div>` + Array.from({ length: 10 }, (_, i) => i + 1).map(n => `<div class="row" style="padding:5px 0;${n % 2 ? '' : 'background:var(--card2);border-radius:6px'}"><span style="width:44px;padding-left:6px">${n}</span>${rp.map(x => { const p = rpePct(n, x); return `<span class="grow" style="text-align:right;padding-right:4px">${p == null ? '—' : one ? num(Math.round(one * p / 100 * 2) / 2) : p.toFixed(1) + '%'}</span>`; }).join('')}</div>`).join('');
+  const toKg = v => kg() ? v : v / LB_PER_KG, d = dotsKg(toKg(parseFloat(lab.total)), toKg(parseFloat(lab.bw)), !!S.women);
+  const li = v => { const x = parseFloat(v); return x > 0 ? (kg() ? x / 2.54 : x) : null; };
+  const wv = lab.wt || (S.bw ? wt(S.bw) : ''), bf = navyBf(li(lab.h), li(lab.waist), li(lab.neck), li(lab.hips), !!S.women), wLb = parseFloat(wv) > 0 ? fromShow(parseFloat(wv)) : null, f = bf && wLb ? ffmi(wLb, bf, li(lab.h)) : null;
+  const bc = $('#labBc'); if (bc) bc.innerHTML = bf ? `<div class="row" style="margin-top:12px"><div class="grow"><div class="stat">${bf.toFixed(1)}%</div><div class="cap">body fat (Navy)</div></div>${f ? `<div class="grow"><div class="stat">${whole(wLb * (1 - bf / 100))}</div><div class="cap">lean ${unit()}</div></div><div class="grow"><div class="stat">${f[1].toFixed(1)}</div><div class="cap">FFMI, normalized</div></div>` : ''}</div>${f ? `<div style="color:var(--gold);margin-top:6px">${ffmiBand(f[1])}</div>` : ''}` : '';
+  const dd = $('#labDots'); if (dd) dd.innerHTML = d ? `<div class="stat" style="font-size:40px;margin-top:8px">${Math.round(d)}</div><div style="color:var(--gold)">${dotsBand(d)}</div>` : '';
+}
+PAGES.lab = () => {
+  lab.h = heightShow(); // always from the stored inches, so a unit switch can't misread it
+  if (!lab.waist) { const t = [...(S.tape || [])].sort((a, b) => a.d < b.d ? 1 : -1).find(m => m.waist && m.neck); if (t) { lab.waist = lenShow(t.waist); lab.neck = lenShow(t.neck); lab.hips = t.hips ? lenShow(t.hips) : ''; } }
+  if (lab.total == null) { const b = ['Barbell_Squat', 'Barbell_Bench_Press_-_Medium_Grip', 'Barbell_Deadlift'].map(id => bestE1(id)); lab.total = b.every(x => x > 0) ? num(Math.round(toShow(b[0] + b[1] + b[2]))) : ''; lab.bw = S.bw ? wt(S.bw) : ''; }
+  setTimeout(labFill);
+  return head('Lab', 'How the numbers are made', 'Study') + `<div class="pad" style="display:grid;gap:14px">
+  <div class="card"><h3>Estimate a 1RM</h3><p class="sub" style="margin:2px 0 10px">Six published equations from one set. They agree at low reps and spread apart past about 10, which is why Lift trusts heavy sets most.</p>
+    <div class="row" style="gap:8px"><input class="field grow" id="labW" inputmode="decimal" placeholder="Weight (${unit()})" value="${esc(lab.w)}"><input class="field grow" id="labR" inputmode="numeric" placeholder="Reps" value="${esc(lab.r)}"></div><div id="labEst" style="margin-top:6px"></div></div>
+  <div class="card"><h3>RPE chart</h3><p class="sub" style="margin:2px 0 10px">What to load for a set at a target effort. RPE 8 means about two reps left in the tank. Based on the chart Mike Tuchscherer popularized; your own numbers will drift a few percent.</p>
+    <input class="field" id="labOrm" inputmode="decimal" placeholder="Your 1RM (${unit()}), or leave empty for %" value="${esc(lab.orm)}"><div id="labRpe" style="margin-top:10px;font-size:15px"></div></div>
+  <div class="card"><h3>DOTS score</h3><p class="sub" style="margin:2px 0 10px">Powerlifting's bodyweight-fair score: total × 500 ÷ a curve of bodyweight.</p>
+    <div class="row" style="gap:6px;margin-bottom:8px">${[['Men', false], ['Women', true]].map(([l, v]) => `<button class="chip ${!!S.women === v ? 'on' : ''}" data-act="labSex" data-v="${v ? 1 : 0}">${l}</button>`).join('')}</div>
+    <div class="row" style="gap:8px"><input class="field grow" id="labTotal" inputmode="decimal" placeholder="Total (${unit()})" value="${esc(lab.total)}"><input class="field grow" id="labBw" inputmode="decimal" placeholder="Bodyweight" value="${esc(lab.bw)}"></div><div id="labDots"></div>
+    ${lab.total ? '<p class="cap" style="margin:8px 0 0">Pre-filled from your best squat, bench and deadlift estimates and your bodyweight.</p>' : ''}</div>
+  <div class="card"><h3>Body composition</h3><p class="sub" style="margin:2px 0 10px">The US Navy tape method estimates body fat from height, waist and neck${S.women ? ' and hips' : ''}; it usually lands within 3 to 4 points of a DEXA scan. FFMI then shows how much lean mass you carry for your height. Measure in ${kg() ? 'cm' : 'inches'}; the DOTS Men/Women switch applies here too.</p>
+    <div class="row" style="gap:8px"><input class="field grow" id="labH" inputmode="decimal" placeholder="Height (${kg() ? 'cm' : 'in'})" value="${esc(lab.h)}"><input class="field grow" id="labWt" inputmode="decimal" placeholder="Weight (${unit()})" value="${esc(lab.wt || (S.bw ? wt(S.bw) : ''))}"></div>
+    <div class="row" style="gap:8px;margin-top:8px"><input class="field grow" id="labWaist" inputmode="decimal" placeholder="Waist" value="${esc(lab.waist)}"><input class="field grow" id="labNeck" inputmode="decimal" placeholder="Neck" value="${esc(lab.neck)}">${S.women ? `<input class="field grow" id="labHips" inputmode="decimal" placeholder="Hips" value="${esc(lab.hips)}">` : ''}</div><div id="labBc"></div></div></div>`;
+};
+
+
+// ─── Measurements (2.7): tape in inches internally, cm when the app is in kg; Navy body-fat trend like Android 0.76 ───
+const TAPE = [['waist', 'Waist'], ['neck', 'Neck'], ['hips', 'Hips'], ['chest', 'Chest'], ['arm', 'Arm'], ['thigh', 'Thigh'], ['calf', 'Calf']];
+const lenU = () => kg() ? 'cm' : 'in', lenShow = i => String(Math.round((kg() ? i * 2.54 : i) * 4) / 4), lenIn = v => { const x = parseFloat(String(v).replace(',', '.')); return x > 0 ? (kg() ? x / 2.54 : x) : null; };
+// Stored height (inches) in the unit on screen: whole cm, or inches to the quarter.
+const heightShow = () => S.heightIn > 0 ? (kg() ? String(Math.round(S.heightIn * 2.54)) : String(Math.round(S.heightIn * 4) / 4)) : '';
+function fatSeries() {
+  const h = S.heightIn; if (!(h > 0)) return [];
+  return (S.tape || []).filter(m => m.waist && m.neck).map(m => { const bf = navyBf(h, m.waist, m.neck, m.hips, !!S.women); if (!bf) return null;
+    const t = new Date(m.d + 'T12:00').getTime(), near = S.bwLog.map(x => [Math.abs(new Date(x.d + 'T12:00').getTime() - t), x.lb]).sort((a, b) => a[0] - b[0])[0];
+    return { t, bf, lb: near && near[0] <= 7 * DAY ? near[1] : null }; }).filter(Boolean);
+}
+PAGES.tape = () => {
+  const list = [...(S.tape || [])].sort((a, b) => a.d < b.d ? 1 : -1), fat = fatSeries();
+  const since = TAPE.map(([k, l]) => { const pts = [...(S.tape || [])].sort((a, b) => a.d < b.d ? -1 : 1).filter(m => m[k]); return pts.length >= 2 ? [l, pts[0][k], pts[pts.length - 1][k], pts[0].d] : null; }).filter(Boolean);
+  const wf = fat.filter(x => x.lb), rc = wf.length >= 2 ? [wf[wf.length - 1].lb * wf[wf.length - 1].bf / 100 - wf[0].lb * wf[0].bf / 100, wf[wf.length - 1].lb * (1 - wf[wf.length - 1].bf / 100) - wf[0].lb * (1 - wf[0].bf / 100)] : null;
+  const sg = v => (v >= 0 ? '+' : '−') + whole(Math.abs(v)) + ' ' + unit();
+  return head('Measurements', `Tape in ${kg() ? 'centimeters' : 'inches'}`, 'Profile') + `<div class="pad" style="display:grid;gap:14px">
+  <div class="card"><h3>Log today</h3><p class="sub" style="margin:2px 0 10px">Measure about once a month, same time of day, tape snug but not tight. Fill in any you have.</p>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">${TAPE.map(([k, l]) => `<input class="field" id="tp_${k}" inputmode="decimal" placeholder="${l} (${lenU()})">`).join('')}</div><label class="row" style="margin-top:8px;gap:8px"><span class="grow">Height (${lenU()})<div class="cap">Used for the body fat estimate</div></span><input class="field" style="width:40%" id="tp_h" inputmode="decimal" placeholder="—" value="${esc(heightShow())}"></label>
+    <button class="btn" style="margin-top:10px" data-act="tapeSave">Save Measurements</button></div>
+  ${fat.length ? `<div class="card"><h3>Body fat estimate</h3><p class="sub" style="margin:2px 0 8px">US Navy tape method. Good for the trend; any single reading can be 3 to 4 points off.</p><div class="stat">${fat[fat.length - 1].bf.toFixed(1)}%</div>${fat.length > 1 ? `<div class="cap">${(d => (d >= 0 ? '+' : '−') + Math.abs(d).toFixed(1))(fat[fat.length - 1].bf - fat[0].bf)} points since ${new Date(fat[0].t).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}</div>` : ''}${rc ? `<p style="margin:6px 0 0;font-weight:600;${rc[0] <= 0 && rc[1] >= 0 ? 'color:var(--gold)' : ''}">Fat ${sg(rc[0])} · Lean ${sg(rc[1])}</p>` : ''}${fat.length > 1 ? chart(fat.map(x => [x.t, x.bf])) : ''}</div>` : (S.tape || []).some(m => m.waist && m.neck) && !S.heightIn ? '<p class="cap">Add your height above to see a body fat estimate.</p>' : ''}
+  ${since.length ? `<div class="card"><h3>Since you started</h3>${since.map(([l, a, b, d]) => `<div class="row" style="padding:5px 0"><div class="grow">${l}<div class="cap">since ${new Date(d + 'T12:00').toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}</div></div><span class="sub" style="margin:0 10px 0 0">${lenShow(a)} → ${lenShow(b)} ${lenU()}</span><b>${Math.abs(b - a) < 0.05 ? 'same' : (b > a ? '+' : '−') + lenShow(Math.abs(b - a))}</b></div>`).join('')}</div>` : ''}
+  ${list.length ? `<div class="card list" style="padding:2px 16px">${list.map(m => `<div class="li"><div class="grow"><h3 style="font-weight:500">${dateStr(new Date(m.d + 'T12:00').getTime())}</h3><div class="cap">${TAPE.filter(([k]) => m[k]).map(([k, l]) => l + ' ' + lenShow(m[k])).join(' · ')}</div></div><button class="link" style="color:var(--ink3)" data-act="tapeDel" data-d="${m.d}">Delete</button></div>`).join('')}</div>` : ''}</div>`;
+};
+
+// ─── Question of the day (2.9), like Android 0.78 ───
+const today0 = () => { const d = new Date(); return Math.floor((d.getTime() - d.getTimezoneOffset() * 60000) / DAY); };
+function qodOf(day) { const Q = STUDY.quiz, n = Q.length, cyc = Math.floor(day / n); let a = cyc * 7919 + 1;
+  const rnd = () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  const ord = Q.map((_, i) => i); for (let i = n - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [ord[i], ord[j]] = [ord[j], ord[i]]; } return Q[ord[((day % n) + n) % n]]; }
+function qodCard() {
+  const day = today0(), q = qodOf(day), Q = S.qod || { day: -1, pick: -1, streak: 0, best: 0 }, picked = Q.day === day ? Q.pick : -1, streak = Q.day >= day - 1 ? Q.streak : 0;
+  return `<p class="sec-t">Question of the day</p><div class="pad"><div class="card"><h3>${esc(q.t)}</h3><div style="display:grid;gap:6px;margin-top:10px">${q.o.map((o, i) => `<button class="card" style="padding:10px 12px;text-align:left;background:${picked < 0 ? 'var(--card2)' : i === q.k ? 'rgba(48,209,88,.22)' : i === picked ? 'rgba(255,69,58,.22)' : 'var(--card2)'}" data-act="qod" data-i="${i}">${esc(o)}</button>`).join('')}</div>
+  ${picked >= 0 ? `<p class="sub" style="margin:10px 0 0">${picked === q.k ? 'Right. ' : 'Not quite. '}${esc(q.w)}</p><button class="link" data-act="article" data-id="${esc(q.a)}">Read the article</button>` : ''}
+  <p class="cap" style="margin:8px 0 0;${streak > 1 ? 'color:var(--gold)' : ''}">${streak > 1 ? streak + ' days in a row right' + (Q.best > streak ? ' · best ' + Q.best : '') : Q.best > 1 ? 'Best streak: ' + Q.best + ' days' : 'A new question every day. Get it right on consecutive days to build a streak.'}</p></div></div>`;
+}
+
 // ─── Profile ───
 VIEWS.profile = () => {
   const ws = done();
   const total = ws.reduce((a, w) => a + volume(w), 0);
-  return head('Profile') + `<div class="pad"><div class="card"><div class="row"><div class="grow"><div class="stat">${ws.length}</div><div class="cap">workouts</div></div><div class="grow"><div class="stat">${total >= 1e5 ? Math.round(toShow(total) / 1000) + 'k' : whole(total)}</div><div class="cap">${unit()} lifted</div></div><div class="grow"><div class="stat">${ws.reduce((a, w) => a + prsIn(w).length, 0)}</div><div class="cap">PRs</div></div></div></div></div>
+  const av = S.avatar ? `<img src="${S.avatar}" alt="Your photo" style="width:72px;height:72px;border-radius:50%;object-fit:cover">` : `<span style="width:72px;height:72px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(140deg,var(--acc),#8f1520);color:#fff;font-size:26px;font-weight:700">${esc((S.name || '').split(/\s+/).filter(Boolean).slice(0, 2).map(x => x[0]).join('').toUpperCase()) || ico('user', 32)}</span>`;
+  return head('Profile') + `<div class="pad" style="margin-bottom:12px"><div class="card row"><label style="position:relative;cursor:pointer" aria-label="${S.avatar ? 'Change your photo' : 'Add a photo'}">${av}<input type="file" accept="image/*" id="avatarFile" hidden><span style="position:absolute;right:-2px;bottom:-2px;width:26px;height:26px;border-radius:13px;background:var(--acc);color:#fff;display:grid;place-items:center;border:2px solid var(--card)">${ico('plus', 14, 3)}</span></label>
+    <div class="grow"><h2>${esc(S.name || 'Your profile')}</h2><div class="cap">${S.bw ? wt(S.bw) + ' ' + unit() + ' · ' : ''}${ws.length ? 'logging since ' + new Date(ws[ws.length - 1].start).toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : 'tap the photo to add one'}</div>${S.avatar ? `<button class="link" style="font-size:13px;min-height:28px;color:var(--ink3)" data-act="rmAvatar">Remove photo</button>` : ''}</div></div></div>
+  <div class="pad"><div class="card"><div class="row"><div class="grow"><div class="stat">${ws.length}</div><div class="cap">workouts</div></div><div class="grow"><div class="stat">${total >= 1e5 ? Math.round(toShow(total) / 1000) + 'k' : whole(total)}</div><div class="cap">${unit()} lifted</div></div><div class="grow"><div class="stat">${ws.reduce((a, w) => a + prsIn(w).length, 0)}</div><div class="cap">PRs</div></div></div></div></div>
   ${S.bwLog.length >= 2 ? `<p class="sec-t">Bodyweight</p><div class="pad"><div class="card"><div class="row"><div class="grow"><div class="stat">${wt(S.bwLog[S.bwLog.length - 1].lb)} ${unit()}</div><div class="cap">${(() => { const a = S.bwLog[0], b = S.bwLog[S.bwLog.length - 1], dd = b.lb - a.lb; return (dd >= 0 ? '+' : '−') + wt(Math.abs(dd)) + ' ' + unit() + ' since ' + new Date(a.d + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); })()}</div></div></div>${chart(S.bwLog.map(x => [new Date(x.d + 'T12:00').getTime(), toShow(x.lb)]))}</div></div>` : ''}
   <p class="sec-t">You</p><div class="pad"><div class="card" style="display:grid;gap:12px">
     <label class="row"><span class="grow">Name</span><input class="field" style="width:55%" id="pName" value="${esc(S.name)}" placeholder="Your name"></label>
@@ -641,40 +853,129 @@ VIEWS.profile = () => {
   </div></div>
   ${S.templates.length ? `<p class="sec-t">Templates</p><div class="pad"><div class="card list" style="padding:2px 16px">${S.templates.map(t => `<div class="li"><div class="grow"><h3 style="font-weight:500">${esc(t.name)}</h3><div class="cap">${t.ex.length} exercises</div></div><button class="link" data-act="tpl" data-id="${t.id}">Edit</button></div>`).join('')}</div></div>` : ''}
   <div class="pad" style="margin-top:10px"><button class="btn sec" data-act="newTpl">${ico('plus', 18)}New Template</button></div>
+  <p class="sec-t">Body</p><div class="pad"><div class="card list" style="padding:2px 16px"><button class="li" data-act="tape"><span>📏</span><div class="grow"><h3>Measurements</h3><div class="cap">${(S.tape || []).length ? (S.tape.length + ' entr' + (S.tape.length === 1 ? 'y' : 'ies') + (fatSeries().length ? ' · ' + fatSeries().slice(-1)[0].bf.toFixed(1) + '% body fat' : '')) : 'Tape measurements and a body fat estimate'}</div></div>${ico('chev', 16)}</button></div></div>
+  <p class="sec-t">Friends</p><div class="pad"><div class="card list" style="padding:2px 16px"><button class="li" data-act="lb"><span style="color:var(--gold)">🏆</span><div class="grow"><h3>Leaderboard</h3><div class="cap">${S.lb?.id ? 'Group "' + esc(S.lb.group) + '"' : 'Compare consistency, gains and workout quality'}</div></div>${ico('chev', 16)}</button></div></div>
   <p class="sec-t">Backup</p><div class="pad"><div class="card" style="display:grid;gap:8px">
     <p class="sub" style="margin:0">Your workouts live only on this phone. Save a backup now and then, especially before deleting the app.</p>
     <button class="btn" data-act="export">Save Backup File</button>
+    <button class="btn sec" data-act="exportCsv">Export Spreadsheet (CSV)</button>
     <button class="btn sec" data-act="copyBackup">Copy Backup Text</button>
     <label class="btn sec">Restore From File<input type="file" accept=".json,application/json,text/plain" id="importFile" hidden></label>
+    ${(u => u ? `<button class="btn sec" data-act="askUndoRestore">Undo Last Restore</button><p class="cap" style="margin:-2px 0 0">From ${dateStr(u.at)}. Available for 7 days.</p>` : '')(undoInfo())}
     <label class="btn sec">Import From Strong or Hevy<input type="file" accept=".csv,text/csv,text/plain" id="csvFile" hidden></label>
     <p class="cap" style="margin:0">In Strong: Settings › Export Data. In Hevy: Settings › Export & Import Data. Save the CSV to Files, then pick it here.</p>
     ${S.workouts.some(w => w.src) ? `<button class="btn sec" style="color:var(--acc)" data-act="askUndoImport">Remove Imported Workouts</button>` : ''}
     ${storageOk ? '' : '<p class="cap" style="color:var(--acc)">This browser isn\'t letting Lift save. Open it from the Home Screen icon (not a private tab) so your data sticks.</p>'}
   </div></div>
   <p class="sec-t">Install on iPhone</p><div class="pad"><div class="card"><ol style="margin:0;padding-left:20px;line-height:1.6"><li>Open this page in Safari.</li><li>Tap the Share button, then <b>Add to Home Screen</b>.</li><li>Open Lift from the new icon. It runs full screen and works offline.</li></ol></div></div>
-  <p class="cap pad" style="margin-top:16px;text-align:center">Lift for iPhone · made by AJ · v1.5</p>`;
+  <p class="cap pad" style="margin-top:16px;text-align:center">Lift for iPhone · made by AJ · v3.2</p>`;
 };
-function backupText() { return JSON.stringify({ app: 'Lift for iPhone', exported: new Date().toISOString(), data: { ...S, rest: null } }); }
+// Center-crops to a 256 px JPEG so it fits comfortably in storage.
+function setAvatar(file) {
+  const img = new Image(), url = URL.createObjectURL(file);
+  img.onload = () => { const c = document.createElement('canvas'), s = Math.min(img.naturalWidth, img.naturalHeight); c.width = c.height = 256;
+    c.getContext('2d').drawImage(img, (img.naturalWidth - s) / 2, (img.naturalHeight - s) / 2, s, s, 0, 0, 256, 256);
+    S.avatar = c.toDataURL('image/jpeg', 0.85); URL.revokeObjectURL(url); save(true); render(); toast('Photo updated'); };
+  img.onerror = () => toast("Couldn't read that photo");
+  img.src = url;
+}
+// Spreadsheet export: one row per set, like Strong's.
+function csvText() {
+  const q = v => { const t = String(v ?? ''); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  const rows = [['Date', 'Workout', 'Duration (min)', 'Exercise', 'Set', 'Type', `Weight (${unit()})`, 'Reps', 'RPE', 'Est. 1RM', 'Notes']];
+  for (const w of done().slice().reverse()) w.ex.forEach(e => e.sets.forEach((s, i) => rows.push([new Date(w.start).toLocaleString('sv').slice(0, 16), w.name, Math.round((w.end - w.start) / 60000), exName(e.eid), i + 1, { N: 'Working', W: 'Warm-up', D: 'Drop', X: 'Missed' }[s.t] ?? s.t, s.w == null ? '' : wt(s.w), s.r ?? '', s.rpe ?? '', WORK(s) && e1rm(s.w, s.r, s.rpe) ? whole(e1rm(s.w, s.r, s.rpe)) : '', w.notes])));
+  return rows.map(r => r.map(q).join(',')).join('\n');
+}
+async function exportCsv() {
+  const file = new File([csvText()], 'Lift workouts ' + new Date().toLocaleDateString('en-CA') + '.csv', { type: 'text/csv' });
+  try { if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: 'Lift workouts' }); return; } } catch (e) { if (e.name === 'AbortError') return; }
+  try { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; document.body.append(a); a.click(); a.remove(); } catch (e) { toast("Couldn't save a file here"); }
+}
+// Backup reminder (3.2): a backup file or copied backup text counts. (The spreadsheet doesn't: it can't be restored.)
+function backedUp() { S.backupAt = Date.now(); S.backupCount = done().length; save(true); if (tab === 'today' && !stack.length) render(); }
+const sinceBackup = () => done().length - Math.max(S.backupCount || 0, S.backupSnooze || 0);
+function backupText() { return JSON.stringify({ app: 'Lift for iPhone', format: 2, exported: new Date().toISOString(), data: { ...S, rest: null } }); }
 async function exportBackup() {
   const name = 'Lift backup ' + new Date().toLocaleDateString('en-CA') + '.json';
   const file = new File([backupText()], name, { type: 'application/json' });
-  try { if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: 'Lift backup' }); return; } } catch (e) { if (e.name === 'AbortError') return; }
-  try { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.append(a); a.click(); a.remove(); toast('Backup saved'); } catch (e) { toast('Couldn\'t save a file here. Use Copy Backup Text.'); }
+  try { if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: 'Lift backup' }); backedUp(); return; } } catch (e) { if (e.name === 'AbortError') return; }
+  try { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.append(a); a.click(); a.remove(); backedUp(); toast('Backup saved'); } catch (e) { toast('Couldn\'t save a file here. Use Copy Backup Text.'); }
 }
+
+// ─── Restore (3.2): checks the file, then Replace (everything from the backup) or Merge (add what's missing). ───
+// Every backup this app has written holds the whole state, so older files restore completely too.
+// Before either, the phone's current data is kept under UNDO_KEY for 7 days so the restore can be undone.
+const UNDO_KEY = KEY + '.before-restore';
+let pendingRestore = null, undoMem = null;
+// Turns a parsed backup into a full state, or throws if it isn't a Lift backup.
+function backupState(text) {
+  const j = JSON.parse(text), d = j && typeof j === 'object' ? (j.data ?? j) : null;
+  if (!d || !Array.isArray(d.workouts)) throw new Error('not a Lift backup');
+  if (!d.workouts.every(w => w && typeof w.id === 'string' && Array.isArray(w.ex))) throw new Error('damaged workouts');
+  for (const k of ['templates', 'custom', 'read', 'saved', 'bwLog', 'tape', 'missed']) if (d[k] != null && !Array.isArray(d[k])) throw new Error('damaged ' + k);
+  return { st: normalize(d), exported: j.exported || null };
+}
+// Fills in anything an older version didn't have.
+function normalize(d) { const st = migrateHeight(Object.assign(fresh(), d)); st.rest = null; return st; }
 function importBackup(text) {
-  try {
-    const j = JSON.parse(text), d = j.data ?? j;
-    if (!Array.isArray(d.workouts)) throw new Error('not a Lift backup');
-    const ids = new Set(S.workouts.map(w => w.id));
-    const added = d.workouts.filter(w => !ids.has(w.id));
-    S.workouts.push(...added);
-    for (const t of d.templates ?? []) if (!S.templates.some(x => x.id === t.id)) S.templates.push(t);
-    for (const c of d.custom ?? []) if (!S.custom.some(x => x.id === c.id)) S.custom.push(c);
-    S.read = [...new Set([...S.read, ...(d.read ?? [])])];
-    if (!S.bw && d.bw) S.bw = d.bw;
-    save(true); render(); toast(`Restored ${added.length} workout${added.length === 1 ? '' : 's'}`);
-  } catch (e) { toast('That file isn\'t a Lift backup'); }
+  try { pendingRestore = backupState(text); } catch (e) { toast('That file isn\'t a Lift backup. Nothing changed.'); return; }
+  const b = pendingRestore.st, n = b.workouts.filter(w => w.end).length, when = pendingRestore.exported ? new Date(pendingRestore.exported).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : null;
+  const extra = [(b.tape || []).length && (b.tape.length + ' measurement' + (b.tape.length === 1 ? '' : 's')), b.bwLog.length && (b.bwLog.length + ' weigh-in' + (b.bwLog.length === 1 ? '' : 's')), Object.keys(b.notes || {}).length && (Object.keys(b.notes).length + ' note' + (Object.keys(b.notes).length === 1 ? '' : 's'))].filter(Boolean);
+  modal(`<h2>Restore backup?</h2><p class="sub">${when ? 'Saved ' + when + '. ' : ''}${n} workout${n === 1 ? '' : 's'}${extra.length ? ', ' + extra.join(', ') : ''}.</p>
+    <div style="display:grid;gap:8px;margin-top:14px">
+      <button class="btn" data-act="restoreMerge">Merge</button><p class="cap" style="margin:-2px 0 4px">Adds what this phone doesn't have. Keeps everything already here and your settings.</p>
+      <button class="btn sec" style="color:var(--acc)" data-act="restoreReplace">Replace</button><p class="cap" style="margin:-2px 0 4px">Makes this phone match the backup: workouts, templates, measurements, notes and settings.</p>
+      <button class="btn sec" data-act="closeModal">Cancel</button></div>
+    <p class="cap" style="margin:10px 0 0">Either way, Profile › Undo Last Restore puts things back for 7 days.</p>`);
 }
+// This phone keeps its own leaderboard identity, so two phones never share one row. A phone with none (a fresh
+// install) takes the backup's, which is the same phone coming back.
+function lbAfter(local, b) { return local.lb?.id ? local.lb : b.lb ?? local.lb ?? null; }
+function mergeState(local, b) {
+  const m = JSON.parse(JSON.stringify(local)), byId = (a, add) => { const ids = new Set(a.map(x => x.id)); for (const x of add || []) if (x && !ids.has(x.id)) a.push(x); return a; };
+  const byDay = (a, add) => { const ds = new Set((a || []).map(x => x.d)); return [...(a || []), ...(add || []).filter(x => x && !ds.has(x.d))].sort((x, y) => x.d < y.d ? -1 : 1); };
+  byId(m.workouts, b.workouts.filter(w => w.end)); byId(m.templates, b.templates); byId(m.custom, b.custom);
+  for (const k of ['read', 'saved', 'missed']) m[k] = [...new Set([...(m[k] || []), ...(b[k] || [])])];
+  m.bwLog = byDay(m.bwLog, b.bwLog); m.tape = byDay(m.tape, b.tape);
+  m.notes = { ...(b.notes || {}), ...Object.fromEntries(Object.entries(m.notes || {}).filter(([, v]) => v && v.trim())) };
+  m.restFor = { ...(b.restFor || {}), ...(m.restFor || {}) };
+  m.quizBest = Math.max(m.quizBest || 0, b.quizBest || 0);
+  if (b.qod && (!m.qod || b.qod.day > m.qod.day)) m.qod = { ...b.qod, best: Math.max(b.qod.best || 0, m.qod?.best || 0) }; else if (m.qod && b.qod) m.qod.best = Math.max(m.qod.best || 0, b.qod.best || 0);
+  for (const k of ['bw', 'heightIn', 'avatar', 'name']) if (!m[k] && b[k]) m[k] = b[k];
+  m.lb = lbAfter(local, b); if (!local.lb?.id && b.lb?.id) m.lbCache = b.lbCache ?? null;
+  return m;
+}
+function replaceState(local, b) {
+  const r = JSON.parse(JSON.stringify(b));
+  // A workout in progress on this phone stays; an old one saved in the backup doesn't come back.
+  r.active = local.active ?? null; r.rest = null;
+  r.lb = lbAfter(local, b); if (local.lb?.id) r.lbCache = local.lbCache ?? null;
+  r.hideInstall = local.hideInstall; r.backupAt = local.backupAt; r.backupCount = local.backupCount; r.backupSnooze = local.backupSnooze;
+  return r;
+}
+function applyRestore(mode) {
+  if (!pendingRestore) return;
+  const before = JSON.stringify({ at: Date.now(), data: S });
+  undoMem = before;
+  let kept = true; try { localStorage.setItem(UNDO_KEY, before); } catch (e) { kept = false; }
+  const was = done().length;
+  S = mode === 'replace' ? replaceState(S, pendingRestore.st) : mergeState(S, pendingRestore.st);
+  // After Replace the phone matches a backup file that exists, so the reminder counts from here.
+  if (mode === 'replace') { S.backupAt = pendingRestore.exported ? Date.parse(pendingRestore.exported) || Date.now() : Date.now(); S.backupCount = done().length; }
+  pendingRestore = null; closeModal(); save(true); render();
+  const now = done().length;
+  toast(storageOk ? (mode === 'replace' ? `Restored: ${now} workout${now === 1 ? '' : 's'}` : `Merged: ${now - was} workout${now - was === 1 ? '' : 's'} added`) + (kept ? '' : '. Undo works until you close the app.') : 'Restored, but this phone couldn\'t save it. Keep your backup file.');
+}
+function undoInfo() { try { const r = undoMem ?? localStorage.getItem(UNDO_KEY); if (!r) return null; const j = JSON.parse(r); return Date.now() - j.at < 7 * DAY ? j : null; } catch (e) { return null; } }
+function undoRestore() {
+  const u = undoInfo(); if (!u) { toast('Nothing to undo'); return; }
+  S = normalize(u.data); save(true);
+  if (!storageOk) { toast('This phone couldn\'t save. Keep your backup file.'); render(); return; }
+  undoMem = null; try { localStorage.removeItem(UNDO_KEY); } catch (e) {}
+  closeModal(); render(); toast('Restore undone');
+}
+// The undo copy expires after 7 days so it doesn't hold storage forever.
+try { const r = localStorage.getItem(UNDO_KEY); if (r && !(Date.now() - JSON.parse(r).at < 7 * DAY)) localStorage.removeItem(UNDO_KEY); } catch (e) {}
 
 // ─── Strong / Hevy import (1.4) ───
 function splitCsv(text, delim) {
@@ -828,15 +1129,42 @@ document.addEventListener('click', e => {
     case 'tUp': { const t = S.templates.find(x => x.id === d.id), i = +d.i; if (i > 0) [t.ex[i - 1], t.ex[i]] = [t.ex[i], t.ex[i - 1]]; save(); render(); break; }
     case 'tDel': { const t = S.templates.find(x => x.id === d.id); t.ex.splice(+d.i, 1); save(); render(); break; }
     case 'glossary': push({ k: 'glossary' }); break;
+    case 'lab': push({ k: 'lab' }); break;
+    case 'tab': go(d.t); setTimeout(() => document.querySelector('[data-act=qod]')?.scrollIntoView({ block: 'center' }), 50); break;
+    case 'shareNotes': { const N = S.notes || {}, txt = 'My Lift Study notes\n\n' + STUDY.articles.filter(a => N[a.id]).map(a => a.title + '\n' + N[a.id].trim() + (a.refs[0] ? '\nSource: ' + a.refs[0] : '')).join('\n\n');
+      if (navigator.share) navigator.share({ text: txt }).catch(() => {}); else navigator.clipboard?.writeText(txt).then(() => toast('Notes copied')); break; }
+    case 'qod': { const day = today0(), q = qodOf(day), Q = S.qod || { day: -1, pick: -1, streak: 0, best: 0 }; if (Q.day === day) break;
+      const right = +d.i === q.k, st = !right ? 0 : Q.day === day - 1 && Q.streak > 0 ? Q.streak + 1 : 1;
+      S.qod = { day, pick: +d.i, streak: st, best: Math.max(Q.best, st) }; save(); render(); break; }
+    case 'tape': push({ k: 'tape' }); break;
+    case 'tapeSave': { const e = { d: new Date().toLocaleDateString('en-CA') }; let any = false;
+      for (const [k] of TAPE) { const v = lenIn($('#tp_' + k)?.value || ''); if (v) { e[k] = v; any = true; } }
+      const hv = lenIn(($('#tp_h')?.value || '').trim()); if (hv) S.heightIn = hv;
+      if (!any) { save(); toast(hv ? 'Height saved' : 'Fill in at least one measurement'); render(); break; }
+      S.tape = (S.tape || []).filter(m => m.d !== e.d).concat([e]); save(); toast('Saved'); render(); break; }
+    case 'tapeDel': if (confirm('Delete this entry?')) { S.tape = (S.tape || []).filter(m => m.d !== d.d); save(); render(); } break;
+    case 'labUse': { lab.orm = d.v; const o = $('#labOrm'); if (o) o.value = d.v; labFill(); break; }
+    case 'labSex': S.women = d.v === '1'; save(); render(); break;
+    case 'lb': push({ k: 'lb' }); if (S.lb?.id) lbSync(); break;
+    case 'lbBoard': lbState.board = +d.n; render(); break;
+    case 'lbSync': if (!lbState.busy) lbSync(); break;
+    case 'lbInvite': { const link = lbInviteLink(), text = 'Join my Lift leaderboard (group "' + S.lb.group + '"):\n' + link + '\n\niPhone: open the link in Safari, then Join.\nAndroid Lift: Profile › Leaderboard › paste this link into Invite.';
+      if (navigator.share) navigator.share({ text }).catch(() => {}); else navigator.clipboard?.writeText(text).then(() => toast('Invite copied')); break; }
+    case 'lbJoin': { const v = id => ($('#' + id)?.value || '').trim(), url = v('lbUrl'), key = v('lbKey'), group = v('lbGroup').toLowerCase().slice(0, 30), name = v('lbName').slice(0, 30);
+      if (!/^https:\/\//.test(url) || key.length < 20 || !group || !name) { toast('Fill in all four boxes'); break; }
+      const rnd = () => crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+      S.lb = { url, key, group, name, id: rnd(), secret: rnd() + rnd() }; save(); lbState.list = null; toast('Joined "' + group + '"'); lbSync(); break; }
+    case 'lbLeave': { const L = S.lb; if (!L?.id || !confirm('Leave this group? Your scores are removed from it.')) break;
+      lbRpc('lift_leave', { p_id: L.id, p_secret: L.secret }).catch(() => {}); S.lb = { url: L.url, key: L.key, group: L.group, name: L.name }; S.lbCache = null; save(); lbState.list = null; render(); toast('Left the group'); break; }
     case 'quizTopic': quizTopic = d.t; newQuiz(); render(); break;
     case 'copyW': { const w = S.workouts.find(x => x.id === d.id);
       const txt = `${w.name} · ${dateStr(w.start)} · ${dur(w.end - w.start)}\n` + w.ex.map(e => `${exName(e.eid)}\n` + e.sets.filter(x => x.t !== 'W').map(x => `  ${x.w != null ? wt(x.w) + ' ' + unit() + ' × ' : ''}${x.r ?? ''}${x.rpe ? ' @' + x.rpe : ''}`).join('\n')).join('\n') + `\nTotal: ${whole(volume(w))} ${unit()}`;
       navigator.clipboard?.writeText(txt).then(() => toast('Copied. Paste it anywhere.'), () => toast('Couldn\'t copy here')); break; }
     case 'tick': fillFromPlaceholder(+d.ei, +d.si); tickSet(+d.ei, +d.si); break;
     case 'addSet': { const sets = S.active.ex[+d.ei].sets, l = sets[sets.length - 1]; sets.push({ w: l?.w ?? null, r: l?.r ?? null, rpe: null, t: 'N', done: false }); save(); renderSheet(); break; }
-    case 'setType': { const s = S.active.ex[+d.ei].sets[+d.si]; s.t = s.t === 'W' ? 'N' : 'W'; save(); renderSheet(); break; }
+    case 'setType': { const s = S.active.ex[+d.ei].sets[+d.si]; s.t = { N: 'W', W: 'D', D: 'X', X: 'N' }[s.t] ?? 'N'; save(); renderSheet(); toast({ N: 'Working set', W: 'Warm-up set', D: 'Drop set', X: 'Missed attempt: never counts as a PR' }[s.t]); break; }
     case 'exMenu': modal(`<h2>${esc(exName(S.active.ex[+d.ei].eid))}</h2><div style="display:grid;gap:8px;margin-top:14px">
-        ${isBarbell(S.active.ex[+d.ei].eid) ? `<button class="btn sec" data-act="warmup" data-ei="${d.ei}">Add Warm-up Sets</button>` : ''}<button class="btn sec" data-act="rpe" data-ei="${d.ei}">Rate Last Set (RPE)</button><button class="btn sec" data-act="delSet" data-ei="${d.ei}">Remove Last Set</button>
+        ${isBarbell(S.active.ex[+d.ei].eid) ? `<button class="btn sec" data-act="warmup" data-ei="${d.ei}">Add Warm-up Sets</button>` : ''}<button class="btn sec" data-act="exRest" data-ei="${d.ei}">Rest Time for This Exercise</button><button class="btn sec" data-act="rpe" data-ei="${d.ei}">Rate Last Set (RPE)</button><button class="btn sec" data-act="delSet" data-ei="${d.ei}">Remove Last Set</button>
         <button class="btn sec" data-act="moveUp" data-ei="${d.ei}">Move Up</button><button class="btn sec" style="color:var(--acc)" data-act="delEx" data-ei="${d.ei}">Remove Exercise</button><button class="btn" data-act="closeModal">Close</button></div>`); break;
     case 'rpe': { const sets = S.active.ex[+d.ei].sets, s = [...sets].reverse().find(x => x.done) ?? sets[sets.length - 1]; modal(`<h2>How hard was it?</h2><p class="sub">10 = no reps left, 9 = one more, 8 = two more.</p><div class="row" style="flex-wrap:wrap;gap:8px;margin-top:10px">${[6, 7, 7.5, 8, 8.5, 9, 9.5, 10].map(v => `<button class="chip ${s.rpe === v ? 'on' : ''}" data-act="setRpe" data-ei="${d.ei}" data-si="${sets.indexOf(s)}" data-v="${v}">${v}</button>`).join('')}</div>`); break; }
     case 'warmup': {
@@ -853,6 +1181,9 @@ document.addEventListener('click', e => {
     case 'editDone': editId = null; render(); break;
     case 'eType': { const w = S.workouts.find(x => x.id === editId), x = w.ex[+d.ei].sets[+d.si]; x.t = x.t === 'W' ? 'N' : 'W'; save(); render(); break; }
     case 'eDel': { const w = S.workouts.find(x => x.id === editId); w.ex[+d.ei].sets.splice(+d.si, 1); w.ex = w.ex.filter(e => e.sets.length); save(); render(); break; }
+    case 'exRest': { const eid = S.active.ex[+d.ei].eid, cur = S.restFor?.[eid] ?? S.restSec;
+      modal(`<h2>Rest for ${esc(exName(eid))}</h2><p class="sub">Used every time you finish a set of this exercise.</p><div class="row" style="flex-wrap:wrap;gap:8px;margin-top:10px">${[45, 60, 90, 120, 150, 180, 240, 300].map(v => `<button class="chip ${cur === v ? 'on' : ''}" data-act="setExRest" data-eid="${esc(eid)}" data-v="${v}">${clock(v)}</button>`).join('')}</div><button class="link" style="margin-top:12px" data-act="setExRest" data-eid="${esc(eid)}" data-v="0">Use my default (${clock(S.restSec)})</button>`); break; }
+    case 'setExRest': S.restFor ??= {}; if (+d.v) S.restFor[d.eid] = +d.v; else delete S.restFor[d.eid]; save(); closeModal(); toast(+d.v ? `Rest ${clock(+d.v)} for this exercise` : 'Using your default rest'); break;
     case 'setRpe': S.active.ex[+d.ei].sets[+d.si].rpe = +d.v; save(); closeModal(); renderSheet(); toast('RPE ' + d.v + ' logged'); break;
     case 'delSet': { const sets = S.active.ex[+d.ei].sets; if (sets.length > 1) sets.pop(); save(); closeModal(); renderSheet(); break; }
     case 'moveUp': { const i = +d.ei; if (i > 0) { const x = S.active.ex; [x[i - 1], x[i]] = [x[i], x[i - 1]]; } save(); closeModal(); renderSheet(); break; }
@@ -885,11 +1216,18 @@ document.addEventListener('click', e => {
     case 'goal': S.weekGoal = +d.n; save(); render(); break;
     case 'toggle': S[d.k] = !S[d.k]; save(); render(); break;
     case 'export': exportBackup(); break;
-    case 'copyBackup': navigator.clipboard?.writeText(backupText()).then(() => toast('Backup copied. Paste it in Notes to keep it.'), () => toast('Couldn\'t copy here')); break;
+    case 'copyBackup': { const c = navigator.clipboard?.writeText(backupText()); if (!c) { toast('Couldn\'t copy here'); break; } c.then(() => { backedUp(); toast('Backup copied. Paste it in Notes to keep it.'); }, () => toast('Couldn\'t copy here')); break; }
+    case 'snoozeBackup': S.backupSnooze = done().length; save(); render(); break;
     case 'closeModal': closeModal(); pickFor = null; break;
+    case 'rmAvatar': S.avatar = null; save(true); render(); break;
+    case 'exportCsv': exportCsv(); break;
     case 'impUnit': IMP.kg = d.u === 'kg'; showImport(); break;
     case 'doImport': doImport(); break;
     case 'undoImport': S.workouts = S.workouts.filter(w => !w.src); save(true); closeModal(); render(); toast('Imported workouts removed'); break;
+    case 'restoreMerge': applyRestore('merge'); break;
+    case 'restoreReplace': applyRestore('replace'); break;
+    case 'askUndoRestore': modal(`<h2>Undo last restore?</h2><p class="sub">Puts back exactly what this phone had just before the restore on ${dateStr(undoInfo()?.at || Date.now())}. Anything logged since then is lost.</p><div style="display:grid;gap:8px;margin-top:14px"><button class="btn" data-act="undoRestore">Undo Restore</button><button class="btn sec" data-act="closeModal">Keep</button></div>`); break;
+    case 'undoRestore': undoRestore(); break;
     case 'askUndoImport': modal(`<h2>Remove imported workouts?</h2><p class="sub">This removes the ${S.workouts.filter(w => w.src).length} workouts that came from Strong or Hevy. Workouts logged in Lift stay.</p><div style="display:grid;gap:8px;margin-top:14px"><button class="btn" data-act="undoImport">Remove Them</button><button class="btn sec" data-act="closeModal">Keep</button></div>`); break;
   }
 });
@@ -902,24 +1240,34 @@ document.addEventListener('input', e => {
     else { const x = w.ex[+t.dataset.ei].sets[+t.dataset.si], v = t.value.replace(',', '.'); if (t.dataset.ew === 'w') x.w = v === '' ? null : fromShow(parseFloat(v)); else x.r = parseInt(v, 10) || null; }
     save(); return;
   }
+  if (['labW', 'labR', 'labOrm', 'labTotal', 'labBw', 'labH', 'labWt', 'labWaist', 'labNeck', 'labHips'].includes(t.id)) { lab[{ labW: 'w', labR: 'r', labOrm: 'orm', labTotal: 'total', labBw: 'bw', labH: 'h', labWt: 'wt', labWaist: 'waist', labNeck: 'neck', labHips: 'hips' }[t.id]] = t.value.replace(',', '.'); if (t.id === 'labH') { const v = lenIn(lab.h); if (v) S.heightIn = v; else if (!lab.h.trim()) delete S.heightIn; save(); } labFill(); }
+  if (t.id === 'noteT') { S.notes = S.notes || {}; const v = t.value.slice(0, 4000); if (v.trim()) S.notes[t.dataset.id] = v; else delete S.notes[t.dataset.id]; save(); }
   if (t.id === 'glossQ') { glossQ = t.value; fillGloss(); }
   if (t.id === 'histQ') { histQ = t.value; clearTimeout(histT); histT = setTimeout(() => { const pos = t.selectionStart; render(); const n = $('#histQ'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } }, 250); }
   if (t.dataset.tn) { const tp = S.templates.find(x => x.id === t.dataset.tn); if (tp) { tp.name = t.value; save(); } }
   if (t.id === 'exQ') { exQ = t.value; fillExList(); }
   if (t.id === 'studyQ') { studyQ = t.value; fillStudy(); }
+  if (t.id === 'lbInvite') { const inv = lbParseInvite(t.value); if (inv) { S.lb = { ...(S.lb || {}), ...inv, invited: true }; save(); render(); toast('Invite filled in'); } }
   if (t.id === 'pName') { S.name = t.value.trim().slice(0, 40); save(); }
   if (t.id === 'pBw') { const v = parseFloat(t.value.replace(',', '.')); if (v > 0) logBw(fromShow(v)); save(); }
 });
 document.addEventListener('change', e => {
-  if (e.target.id === 'importFile' && e.target.files[0]) e.target.files[0].text().then(importBackup);
+  if (e.target.id === 'importFile' && e.target.files[0]) { e.target.files[0].text().then(importBackup, () => toast('Couldn\'t read that file')); e.target.value = ''; }
+  if (e.target.id === 'avatarFile' && e.target.files[0]) { setAvatar(e.target.files[0]); e.target.value = ''; }
   if (e.target.id === 'csvFile' && e.target.files[0]) { e.target.files[0].text().then(previewImport); e.target.value = ''; }
 });
 // After each render, fill the lists that depend on search fields.
 const baseRender = render;
-render = function () { baseRender(); fillExList(); fillStudy(); fillGloss(); };
+// While saving is failing, every screen change tries again, so the data is written as soon as storage works (3.2).
+render = function () { baseRender(); fillExList(); fillStudy(); fillGloss(); if (!storageOk) save(); };
 
 // ─── Boot ───
-render();
-loadData().then(() => { render(); if (S.active) { renderMini(); } if (S.rest) runRest(); }).catch(() => { $('#app').innerHTML = head('Lift', 'Couldn\'t load the exercise library. Check your connection and reopen the app.'); });
+if (hadOldHeight) save(true);
+render(); saveWarn();
+loadData().then(() => { const inv = lbParseInvite(location.hash);
+  if (inv) { history.replaceState(null, '', location.pathname + location.search); tab = 'profile';
+    if (S.lb?.id && S.lb.group !== inv.group) toast('Leave "' + S.lb.group + '" first to join "' + inv.group + '"'); else if (!S.lb?.id) { S.lb = { ...inv, name: S.lb?.name || S.name || '', invited: true }; save(); }
+    stack = [{ p: { k: 'lb' }, y: 0 }]; if (S.lb?.id) lbSync(true); }
+  render(); if (S.active) { renderMini(); } if (S.rest) runRest(); }).catch(() => { $('#app').innerHTML = head('Lift', 'Couldn\'t load the exercise library. Check your connection and reopen the app.'); });
 if ('serviceWorker' in navigator) { try { navigator.serviceWorker.register('sw.js').catch(() => {}); } catch (e) {} }
 }
